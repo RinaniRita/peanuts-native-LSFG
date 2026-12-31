@@ -1,0 +1,60 @@
+# Publish the verified test build in this fork only, never the upstream repository.
+name: Publish LSFG fix APK
+
+on:
+  push:
+    branches: [release-lsfgfix-0.2.3]
+    paths: [.github/workflows/publish-lsfg-fix.yml]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'RinaniRita/peanuts-native-LSFG' && github.ref == 'refs/heads/release-lsfgfix-0.2.3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_SHA: 422cfc343d265e203b1bdf850c465b62c8ec3a8f
+      BUILD_RUN: '52946858444'
+      TAG: v0.2.3-lsfgfix.1
+    steps:
+      - name: Download the exact verified build
+        shell: bash
+        run: |
+          command -v gh >/dev/null || { sudo apt-get update && sudo apt-get install -y gh; }
+          test "$(gh run view "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --json headSha,status,conclusion --jq '[.headSha,.status,.conclusion] | join(" ")')" = "$BUILD_SHA completed success"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/artifacts" --jq '.artifacts[] | select(.id == 18321723323 and .name == "Peanuts-Native-LSFG-Fix" and .expired == false) | .digest')" = 'sha256:52719e1843363eadbcdfc5c4d2c1de55362ee6aa9aad264bd471ac49370b46c6'
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name Peanuts-Native-LSFG-Fix --dir dist
+          cd dist
+          test -s Peanuts-Native-LSFG-Fix.apk
+          test -s signature.txt
+          grep -E "^package: name='dev\.nxnative\.android\.lsfgfix'" apk-badging.txt
+          grep -Fx "application-label:'Peanuts Native LSFG Fix'" apk-badging.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish the standalone test APK as a prerelease
+        shell: bash
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent; then
+            echo "Release tag already exists; refusing to replace it."
+            exit 1
+          fi
+          cat > release-notes.md <<'NOTES'
+          ## Peanuts Native LSFG Fix — standalone test build
+
+          - Fixes the late generated-frame presentation scheduling path that can drop visible generated frames while the overlay remains enabled.
+          - Based on Peanuts Native 0.2.3; tested with frame-presentation regression tests and a full Android ARM64 build.
+          - Application ID: `dev.nxnative.android.lsfgfix`; launcher label: **Peanuts Native LSFG Fix**.
+          - This separately debug-signed test build installs beside the stock app. Use separate build/save folders and back up saves before testing.
+          - Device-level sustained 30-to-60 FPS validation on the AYN Thor Base is still pending.
+          - Download the APK asset directly. The SHA-256 and package/signature verification receipts are included separately.
+          - No game files, firmware, or console keys are included. Use your own lawful dumps only.
+
+          Built from commit `422cfc343d265e203b1bdf850c465b62c8ec3a8f` in this repository.
+          NOTES
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$BUILD_SHA" \
+            --title "Peanuts Native LSFG Fix 0.2.3 (test 1)" --notes-file release-notes.md --prerelease \
+            dist/Peanuts-Native-LSFG-Fix.apk dist/SHA256SUMS.txt dist/apk-badging.txt dist/signature.txt
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,tagName,isPrerelease,assets
