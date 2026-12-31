@@ -63,6 +63,7 @@ int main(void) {
 #include <stdint.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#include <string.h>
 #include "engine/gfx/vk_android/vka_panel.h"
 typedef int VkResult;
 enum { VK_ERROR_DEVICE_LOST = -4, VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE = 1,
@@ -75,17 +76,19 @@ static struct { int q, qmu, display_timing; } V = {1, 1, 1};
 static struct { int fence; } g_fr[1];
 static int g_sdone[1], g_swap, g_fg_on;
 static uint64_t g_refresh_ns = 8437500, g_last_desired;
+static uint64_t ticket;
+static double fg_hold;
 static vkpanel g_panel;
 static vkgrid g_grid;
 static _Atomic uint32_t g_grid_timed, g_grid_late, g_grid_presents;
 static _Atomic uint64_t g_presentation_deadline; // PEANUTS: current display metadata
 _Atomic uint64_t dm_present_ns;   // hle_thread.c: DM_HITCH_DUMP's clock
 static uint64_t test_now, queue_delay, wait_delay, deadline;
-static int submit_error, hung, submitted, presented, unlocked;
+static int submit_error, hung, submitted, presented, unlocked, deadline_enabled;
 int nxhost_fps_limit_get(void);
 static uint64_t now_ns(void) { return test_now; }
 static int vka_hung(void) { return hung; }
-#define VKA_ENV(k, fallback) (fallback)
+#define VKA_ENV(k, fallback) (!strcmp((k), "DM_VK_PRESENT_DEADLINE") ? deadline_enabled : (fallback))
 #define VLOG(...) ((void)0) /* PEANUTS: diagnostic sink absent from this clock fixture. */
 static void pthread_mutex_unlock(int *mu) { assert(mu == &V.qmu); unlocked++; }
 void vka_qhold_add(int k, uint64_t ns) { (void)k; (void)ns; }
@@ -96,14 +99,15 @@ static VkResult submit(int q, int n, const void *si, int fence) {
 static VkResult present(int q, const VkPresentInfoKHR *pi) {
     (void)q; assert(submitted && !unlocked && pi->pNext);
     const VkPresentTimeGOOGLE *pt = pi->pNext->pTimes;
-    assert(pt->presentID == 7); deadline = pt->desiredPresentTime;
-    assert(deadline >= test_now); presented++; return 0;
+    assert(pt->presentID == ticket); deadline = pt->desiredPresentTime;
+    if (!g_fg_on || (deadline_enabled && g_presentation_deadline)) assert(deadline >= test_now);
+    presented++; return 0;
 }
 static struct { VkResult (*vkQueueSubmit)(int, int, const void *, int);
     VkResult (*vkQueuePresentKHR)(int, const VkPresentInfoKHR *); } vk = {submit, present};
 typedef struct { double period, hold; uint64_t ticket; } item;
 static void exercise(void) {
-    item value = {1. / 120, 0, 7}; const item *it = &value;
+    item value = {1. / 120, g_fg_on ? fg_hold : 0, ticket}; const item *it = &value;
     uint32_t idx = 0; unsigned k = 0; int si = 0; VkResult r;
 '''
         body = early + '\n    test_now += wait_delay;\n' + tail + '\n    (void)pr;\n}\n'
@@ -111,6 +115,8 @@ static void exercise(void) {
 int nxhost_fps_limit_get(void) { return 30; }
 static void reset(void) {
     const uint64_t anchor = 1000000000;
+    g_fg_on = 0; ticket = 7; fg_hold = 1. / 60;
+    g_refresh_ns = 8437500; g_presentation_deadline = 0; deadline_enabled = 1;
     g_panel.period = g_refresh_ns; g_panel.last = anchor;
     g_grid.last = anchor; g_last_desired = 0;
     g_grid_timed = g_grid_late = g_grid_presents = 0;
@@ -135,7 +141,51 @@ int main(void) {
     // PEANUTS: the API timestamp is still future, but Android's 11.333 ms queue deadline has elapsed for the old target.
     reset(); g_presentation_deadline = 11333333; test_now = 1000000000 + 27000000; exercise();
     assert(g_grid_late == 1 && g_grid.last >= test_now + g_presentation_deadline);
-    g_presentation_deadline = 0;
+
+    // A generated image and its game frame can arrive together after a slow frame.
+    // Use both measured Thor modes, with a producer stall or a target that is still
+    // in the future but no longer meets the compositor's queue deadline.
+    for (int mode = 0; mode < 2; mode++) {
+        for (int late = 0; late < 2; late++) {
+            reset(); g_fg_on = 1; ticket = 0;
+            g_refresh_ns = mode ? 16666667 : 8437500;
+            g_panel.period = mode ? 16728000 : 8437500;
+            g_presentation_deadline = mode ? 16666667 : 11333333;
+            uint64_t period = (uint64_t)(fg_hold * 1e9);
+            if (period < g_refresh_ns) period = g_refresh_ns;
+            // The late chain must be restarted after vkQueueSubmit's delay.
+            queue_delay = 3000000;
+            g_last_desired = late ? test_now + queue_delay + 1000000 - period : test_now - 33000000;
+            exercise();
+            uint64_t first = vkpanel_up(g_panel.last, g_panel.period, test_now + g_presentation_deadline);
+            assert(g_last_desired == first && deadline == first - g_refresh_ns / 2);
+            assert(!g_grid_timed && !g_grid_presents);
+            uint64_t generated = deadline;
+            unlocked = 0; ticket = 7; queue_delay = 0; test_now += 500000;
+            exercise();
+            assert(deadline == generated + period && g_grid_presents == 1);
+        }
+    }
+    // A fractional/adaptive hold must survive the restart instead of being rounded to the panel's grid.
+    reset(); g_fg_on = 1; ticket = 0; fg_hold = .019; g_presentation_deadline = 11333333;
+    exercise();
+    uint64_t generated = deadline;
+    unlocked = 0; ticket = 7; test_now += 500000;
+    exercise();
+    assert(deadline == generated + 19000000);
+
+    // Before a panel phase is measured, Android's lead is still useful.
+    reset(); g_fg_on = 1; ticket = 0; g_presentation_deadline = 11333333; g_panel.period = 0;
+    exercise();
+    assert(g_last_desired == test_now + g_presentation_deadline);
+
+    // Older hosts with no display metadata (or an explicit opt-out) keep the old fallback.
+    for (int opt_out = 0; opt_out < 2; opt_out++) {
+        reset(); g_fg_on = 1; ticket = 0;
+        if (opt_out) { g_presentation_deadline = 11333333; deadline_enabled = 0; }
+        exercise();
+        assert(g_last_desired == test_now && deadline == test_now - g_refresh_ns / 2);
+    }
     reset(); submit_error = -1; exercise();
     assert(submitted == 1 && !presented && unlocked == 1 && !g_grid_presents && !dm_present_ns);
     reset(); hung = 1; exercise();
