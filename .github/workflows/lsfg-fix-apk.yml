@@ -32,15 +32,16 @@ jobs:
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '10.0.x'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
       - name: Host tools, Android SDK and NDK
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y zsh cmake ninja-build
           python -m pip install lz4==4.4.5 capstone==5.0.9 fonttools==4.67.0
-          set +o pipefail
-          yes | sdkmanager --licenses >/dev/null
-          set -o pipefail
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?missing Android SDK}}"
           echo "ANDROID_NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
