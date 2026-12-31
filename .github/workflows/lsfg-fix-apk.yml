@@ -1,0 +1,87 @@
+# Build the separate LSFG timing test app; this never builds or signs the stock release.
+name: LSFG fix APK
+
+on:
+  push:
+    branches: [lsfg-thor-fix]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lsfg-fix-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Host tools, Android SDK and NDK
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh cmake ninja-build
+          python -m pip install lz4==4.4.5 capstone==5.0.9 fonttools==4.67.0
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?missing Android SDK}}"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          printf 'sdk.dir=%s\n' "$SDK" > app/local.properties
+          (cd crates && rustup target add aarch64-linux-android)
+      - name: Presentation timing regression
+        run: python3 -m unittest discover -s packer/tests -p test_vk_present_deadline.py
+      - name: Fetch the game's large profile tables
+        run: python3 scripts/tables.py get
+      - name: Build the native on-device packer
+        run: zsh scripts/ondevice-stage.sh "$RUNNER_TEMP/lsfg-packer"
+      - name: Build the independent Android APK
+        shell: bash
+        run: |
+          cd app
+          bash ./gradlew --no-daemon apk \
+            -PnxApp=peanuts \
+            -PnxAppId=lsfgfix \
+            "-PnxLabel=Peanuts Native LSFG Fix" \
+            "-PnxVersion=$(cat ../VERSION)" \
+            -PnxRelease=false -PnxGenericHost=true -PnxLsfg=true -PnxKits=bundled \
+            "-PnxPackStage=$RUNNER_TEMP/lsfg-packer/stage"
+      - name: Verify ID, signature, native engine and package contents
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp app/out/nxnative-android-peanuts.apk dist/Peanuts-Native-LSFG-Fix.apk
+          apk=dist/Peanuts-Native-LSFG-Fix.apk
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?missing Android SDK}}"
+          "$SDK/build-tools/36.0.0/aapt" dump badging "$apk" > dist/apk-badging.txt
+          grep -E "^package: name='dev\.nxnative\.android\.lsfgfix'" dist/apk-badging.txt
+          grep -Fx "application-label:'Peanuts Native LSFG Fix'" dist/apk-badging.txt
+          "$SDK/build-tools/36.0.0/apksigner" verify --print-certs "$apk" > dist/signature.txt
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/lsfg-apk-files.txt"
+          for required in lib/arm64-v8a/libnxhost.so lib/arm64-v8a/libdmsh_xlate.so lib/arm64-v8a/libpeanuts_pack.so assets/pack/python.zip assets/pack/tools.zip; do
+            grep -Fx "$required" "$RUNNER_TEMP/lsfg-apk-files.txt"
+          done
+          (cd dist && sha256sum Peanuts-Native-LSFG-Fix.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Peanuts-Native-LSFG-Fix
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
